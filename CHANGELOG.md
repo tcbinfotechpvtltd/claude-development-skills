@@ -1,6 +1,22 @@
 # Changelog
 Material changes to the global system. Every install is also backed up under `~/.claude/eng-os/backups/`.
 
+## 0.18.0 — 2026-12-08
+Measured on the maintainer's machine over 14 days (646 sessions, 22.4B tokens): 98% of tokens were Claude re-reading the conversation. Sessions ran to almost 1M tokens of context before auto-compaction, and the 10 longest sessions used 38% of all tokens. eng-os itself was about 2–3%. Replaying the same 14 days with each call capped at 150k gives about 56% fewer tokens.
+
+**Settings** (`env`, added only where the user has not set the variable):
+- `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`: no 1M-context models; models that default to 1M are held to 200k (Claude Code docs).
+- `CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000`: auto-compaction at 150k tokens (the docs' minimum is 100,000). A fresh session already holds about 86k on a heavily configured machine, so expect compaction every few dozen steps; raise it in your own `settings.json` `env` if that is too often.
+
+**Session-cost guard** (`prompt_router.py`, UserPromptSubmit): sums the tokens a session has read and written so far from its transcript, counting each new part only once (0.5 s the first time on a 190 MB transcript, about 0.04 s after that). Subagent lines are not counted.
+- At every 30M tokens, the user sees a message to finish the current task and start a new session; Claude gets the same note.
+- Past 100M tokens, new prompts are refused with a message saying how to continue. Adding `#keep-session` to a prompt lets it through. Slash commands and Claude Code's own event prompts are never refused.
+- `session_warn_tokens` and `session_block_tokens` are in `config.json`; a user's `local.json` overrides them, and 0 turns either one off. `ENG_OS_SESSION_GUARD=0` switches the guard off.
+
+**Routing note**: at most 2,500 characters per prompt (was 4,500), so core rules for about two skills; the other skills are named, and their rules follow on a later request.
+
+There are 10 new self-tests (416 in all).
+
 ## 0.17.0 — 2026-11-21
 Six token-efficiency sources read in depth: drona23/claude-token-efficient, awesomo913/Claude-Token-Saver, Anthropic's "Maximizing the value of your Claude Code sessions", mydataschool's "How to save tokens" and DeployHQ's "Free GitHub repos for Claude Code". A Medium article (URL slug "10-tip-to-stop-burning-your-tokens-in-claude-code") returned HTTP 403 to automated fetching and was not read; no workaround was tried. 91 tips: 43 already in eng-os, 16 added (about nine changes), 9 rejected for recorded reasons, 23 not adopted with a reason. Repos were shallow-cloned and read without running their code. Every Claude Code claim was checked in the official docs first. The matrix and the docs facts are in `docs/research/2026-11-tool-survey.md` ("Token-efficiency sources (2026-11-21)").
 
