@@ -20,7 +20,16 @@ MAX_SKILLS = 4
 CTX_FIRST = 200000
 CTX_STEP = 200000
 MAX_CORE_CHARS = 1200     # per skill; `eng-os verify` keeps each section at or under 1,000
-MAX_CONTEXT_CHARS = 4500  # well under Claude Code's 10,000-character hook output cap
+# Core rules for at most two skills per prompt; the rest are only named (measured 2026-12-08: the routing note was
+# 0.3M tokens a fortnight, re-read later on every turn).
+MAX_CONTEXT_CHARS = 2500
+# Session-cost guard: the tokens a session has re-read in total, summed from its transcript. With the context capped
+# at 150k (settings.json), a session costs ~100-150k per step, so a marathon session is the cost (measured
+# 2026-12-08: the 10 longest of 646 sessions used 38% of all tokens). Warn the user at every further WARN; refuse
+# new prompts past BLOCK unless the prompt carries KEEP. Both come from config.json; 0 turns either off.
+SESSION_WARN = 30000000
+SESSION_BLOCK = 100000000
+KEEP = "#keep-session"
 # Prompts Claude Code writes itself (a background agent finishing, a side-session or CI event) carry another agent's
 # words, not the user's request. Routing on them inserted rules for skills nobody asked for, which every later turn
 # then re-reads (seen 2026-11-18: five unrelated skills routed from subagent reports in one session). The list is
@@ -147,6 +156,104 @@ def context_note(data, session, state_dir):
             "fresh session or runs /compact." % (n // 1000))
 
 
+def config_int(key, default):
+    """A non-negative integer from the user's local.json (kept across installs), else config.json, else default."""
+    for name in ("local.json", "config.json"):
+        try:
+            with open(os.path.join(ENGOS, name)) as fh:
+                v = json.load(fh).get(key)
+            if v is not None:
+                return max(0, int(v))
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+    return default
+
+
+def session_tokens(transcript_path, session, state_dir):
+    """Tokens this session's model calls have read and written in total (main conversation only), counted
+    incrementally: the state file keeps the byte offset already summed, so each prompt reads only the new tail."""
+    if not transcript_path:
+        return 0, {}
+    f = os.path.join(state_dir, "cost-%s.json" % session)
+    try:
+        with open(f) as fh:
+            st = json.load(fh)
+        if st.get("path") != transcript_path:
+            raise ValueError("another transcript")
+    except (OSError, ValueError, AttributeError):
+        st = {}
+    st = {"path": transcript_path, "offset": int(st.get("offset", 0)), "total": int(st.get("total", 0)),
+          "last_id": st.get("last_id"), "warned": int(st.get("warned", 0))}
+    try:
+        with open(transcript_path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            if st["offset"] > size:  # rewritten transcript: start again
+                st.update(offset=0, total=0, last_id=None)
+            fh.seek(st["offset"])
+            chunk = fh.read()
+    except (OSError, TypeError, ValueError):
+        return 0, {}
+    end = chunk.rfind(b"\n") + 1  # a half-written last line waits for the next prompt
+    for raw in chunk[:end].splitlines():
+        if b'"usage"' not in raw or b'"assistant"' not in raw:
+            continue
+        try:
+            o = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        if o.get("isSidechain"):
+            continue
+        m = o.get("message") or {}
+        u = m.get("usage") or {}
+        mid = m.get("id")
+        if mid and mid == st["last_id"]:
+            continue  # one reply is written as several lines carrying the same usage
+        st["last_id"] = mid
+        st["total"] += sum(int(u.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens",
+                                                         "cache_read_input_tokens", "output_tokens"))
+    st["offset"] += end
+    return st["total"], st
+
+
+def save_state(f, st):
+    os.makedirs(os.path.dirname(f), exist_ok=True)
+    tmp = "%s.%d.tmp" % (f, os.getpid())
+    with open(tmp, "w") as fh:
+        json.dump(st, fh)
+    os.replace(tmp, f)
+
+
+def session_guard(data, prompt, session, state_dir):
+    """(block_reason, user_message, note_for_claude); empty strings when the session is within its budget."""
+    if os.environ.get("ENG_OS_SESSION_GUARD") == "0":
+        return "", "", ""
+    warn, block = config_int("session_warn_tokens", SESSION_WARN), config_int("session_block_tokens", SESSION_BLOCK)
+    if not warn and not block:
+        return "", "", ""
+    total, st = session_tokens(data.get("transcript_path"), session, state_dir)
+    if not st:
+        return "", "", ""
+    f = os.path.join(state_dir, "cost-%s.json" % session)
+    m = total // 1000000
+    if block and total >= block and KEEP not in prompt:
+        save_state(f, st)
+        return ("eng-os: this session has used about %dM tokens, over the %dM limit (every step re-reads the whole "
+                "conversation). Start a new session for this request. To continue here anyway, send it again with "
+                "%s in the message." % (m, block // 1000000, KEEP)), "", ""
+    user = note = ""
+    if warn and total >= warn:
+        level = total // warn
+        if level > st["warned"]:
+            st["warned"] = level
+            user = ("eng-os: this session has used about %dM tokens. Finish the current task here, then start a new "
+                    "session for the next one%s." % (m, " (new prompts stop at %dM)" % (block // 1000000) if block else ""))
+            note = ("eng-os session note: this session has used about %dM tokens. Finish the current task; record "
+                    "progress in docs/progress and suggest a new session for anything else." % m)
+    save_state(f, st)
+    return "", user, note
+
+
 def main():
     try:
         data = json.loads(sys.stdin.read() or "{}")
@@ -157,14 +264,28 @@ def main():
         return 0
     session = re.sub(r"[^A-Za-z0-9_-]", "", str(data.get("session_id") or "nosession"))[:80]
     state_dir = os.path.join(ENGOS, "state")
+    block = user = cost_note = ""
+    if not SYSTEM_PROMPT.match(prompt):  # never refuse Claude Code's own event prompts
+        try:
+            block, user, cost_note = session_guard(data, prompt, session, state_dir)
+        except Exception:
+            block = user = cost_note = ""
+    if block:
+        print(json.dumps({"decision": "block", "reason": block}))
+        return 0
     try:
         note = context_note(data, session, state_dir)
     except Exception:
         note = ""
     text = routing(prompt, session, state_dir) if len(prompt) >= 12 and not SYSTEM_PROMPT.match(prompt) else ""
-    out = "\n\n".join(t for t in (note, text) if t)
+    out = "\n\n".join(t for t in (cost_note, note, text) if t)
+    res = {}
     if out:
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": out}}))
+        res["hookSpecificOutput"] = {"hookEventName": "UserPromptSubmit", "additionalContext": out}
+    if user:
+        res["systemMessage"] = user
+    if res:
+        print(json.dumps(res))
     return 0
 
 

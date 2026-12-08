@@ -337,7 +337,7 @@ def main():
         cutoff = time.time() - 3 * 86400
         for f in os.listdir(state):
             p = os.path.join(state, f)
-            if f.startswith(("ctx-", "route-", "reads-", "code-notes-")) and os.path.getmtime(p) < cutoff:
+            if f.startswith(("ctx-", "cost-", "route-", "reads-", "code-notes-")) and os.path.getmtime(p) < cutoff:
                 try:
                     os.remove(p)
                 except OSError:
